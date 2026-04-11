@@ -15,12 +15,22 @@ from dotenv import load_dotenv
 load_dotenv(dotenv_path=Path(__file__).parent / ".env")
 
 from core.engine import run_risk_engine
-from core.extractor import analyze_policy_pdf, merge_extractions
+from core.extractor import analyze_policy_pdf, merge_extractions, analyze_policy_text
 from core.recommender import recommend_policies
-from core.pdf_generator import generate_petition_pdf
+from core.pdf_generator import (
+    generate_petition_pdf,
+    generate_email_pdf,
+    generate_igms_complaint_pdf,
+    generate_consumer_complaint_pdf,
+)
 from core.formulas import _parse_room_rent
 from core.database import get_user_id_from_token, save_analysis, get_user_history, get_profile, upsert_profile
-from core.dispute_chatbot import create_session, process_message, generate_petition_content, DisputeSession
+from core.compare_advisor import enrich_comparison
+from core.dispute_chatbot import (
+    create_session, process_message, generate_petition_content,
+    generate_gro_email_content, generate_igms_complaint_content,
+    generate_consumer_complaint_content, generate_stage_help, DisputeSession,
+)
 
 # Debug mode: set CLAUSEWISE_DEBUG=true in .env to expose PII-protection metadata
 _DEBUG = os.getenv("CLAUSEWISE_DEBUG", "false").lower() == "true"
@@ -224,6 +234,135 @@ async def compare_policies(files: List[UploadFile] = File(...)):
 
 
 # ---------------------------------------------------------------------------
+# Branch B2 — Smart comparison (PDF + text, LLM + web + formula)
+# ---------------------------------------------------------------------------
+
+@app.post("/compare-smart")
+async def compare_smart(
+    pdf1: Optional[UploadFile] = File(None),
+    pdf2: Optional[UploadFile] = File(None),
+    pdf3: Optional[UploadFile] = File(None),
+    texts: Optional[str] = Form(None),  # JSON-encoded list of strings
+):
+    """
+    Smart policy comparison endpoint.
+
+    Accepts up to 3 sources in two modes (send one or the other, not both):
+      PDF mode  — pdf1, pdf2, pdf3   (UploadFile fields)
+      Text mode — texts              (JSON-encoded list of strings, e.g. '["text1","text2"]')
+
+    Each source is passed through the extraction pipeline and risk engine.
+    Results are then enriched with web-search claim-settlement data and an
+    LLM comparative verdict — on top of the 13 existing formulas.
+
+    Returns the same shape as /compare plus:
+      recommendation_reasons : list[str]  — 3 bullet-point explanations
+      web_insight            : str        — claim-settlement note
+    """
+    import json as _json
+
+    # ── Collect inputs ────────────────────────────────────────────────────────
+    pdf_files = [f for f in (pdf1, pdf2, pdf3) if f is not None]
+    text_list: list = []
+
+    if texts:
+        try:
+            parsed = _json.loads(texts)
+            if isinstance(parsed, list):
+                text_list = [t for t in parsed if isinstance(t, str) and t.strip()]
+            else:
+                raise HTTPException(status_code=400, detail="'texts' must be a JSON array of strings.")
+        except _json.JSONDecodeError:
+            raise HTTPException(status_code=400, detail="'texts' field is not valid JSON.")
+
+    total = len(pdf_files) + len(text_list)
+
+    if total < 2:
+        raise HTTPException(status_code=400, detail="Provide at least 2 policies (PDFs or text blocks).")
+    if total > 3:
+        raise HTTPException(status_code=400, detail="Maximum 3 policies allowed.")
+
+    # ── Validate PDF filenames ────────────────────────────────────────────────
+    for upload in pdf_files:
+        if not (upload.filename or "").lower().endswith(".pdf"):
+            raise HTTPException(status_code=400, detail=f"'{upload.filename}' is not a PDF file.")
+
+    results = []
+    scorecards = []
+    temp_paths = []
+
+    try:
+        # ── Process PDF inputs ────────────────────────────────────────────────
+        for upload in pdf_files:
+            temp_path = f"/tmp/cw_smart_{upload.filename}"
+            with open(temp_path, "wb") as f:
+                f.write(await upload.read())
+            temp_paths.append(temp_path)
+
+            extracted = analyze_policy_pdf(temp_path)
+            scorecard = run_risk_engine(extracted)
+            scorecards.append(scorecard)
+            results.append(_format_result_row(scorecard))
+
+        # ── Process text inputs ───────────────────────────────────────────────
+        for raw_text in text_list:
+            extracted = analyze_policy_text(raw_text)
+            scorecard = run_risk_engine(extracted)
+            scorecards.append(scorecard)
+            results.append(_format_result_row(scorecard))
+
+        # ── Formula-based initial ranking (PER) ──────────────────────────────
+        per_values = [sc["formula_breakdown"].get("per") or -9999 for sc in scorecards]
+        best_idx = per_values.index(max(per_values))
+        for i, r in enumerate(results):
+            r["recommended"] = (i == best_idx)
+
+        # ── Enrich with web + LLM ────────────────────────────────────────────
+        results = enrich_comparison(results, scorecards)
+
+        return results
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    finally:
+        for p in temp_paths:
+            if os.path.exists(p):
+                os.remove(p)
+
+
+def _format_result_row(scorecard: dict) -> dict:
+    """Convert a full engine scorecard into the flat comparison row shape."""
+    summary = scorecard["policy_summary"]
+
+    co_pay = summary.get("co_payment", 0) or 0
+    co_pay_str = f"{int(co_pay)}%" if co_pay else "0%"
+
+    room_rent = summary.get("room_rent_limit", "No Limit")
+    cap = _parse_room_rent(room_rent)
+    caps_str = f"₹{cap:,}/day" if cap else "No Limit"
+
+    restoration = summary.get("restoration_benefit", False)
+    restore_str = "Yes, 100%" if restoration else "No"
+
+    premium = summary.get("premium_annual")
+    premium_str = f"₹ {int(premium):,}/yr" if premium else "Check Document"
+
+    return {
+        "insurer": summary.get("carrier") or summary.get("policy_name") or "Unknown",
+        "premium": premium_str,
+        "score": scorecard["score"],
+        "copay": co_pay_str,
+        "caps": caps_str,
+        "restore": restore_str,
+        "recommended": False,       # set after sorting
+        "recommendation_reasons": [],
+        "web_insight": "",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Branch A2 — User profile (personal details)
 # ---------------------------------------------------------------------------
 
@@ -334,6 +473,161 @@ async def generate_petition_from_session(req: PetitionFromSessionRequest):
             media_type="application/pdf",
             headers={"Content-Disposition": 'attachment; filename="ombudsman_petition.pdf"'},
         )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/dispute/generate-gro-email")
+async def generate_gro_email(req: PetitionFromSessionRequest):
+    """Generate a personalized GRO complaint email PDF from a completed dispute session."""
+    session: DisputeSession = _dispute_sessions.get(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if session.stage != "complete":
+        raise HTTPException(status_code=400, detail="Case analysis must be complete before generating documents.")
+    try:
+        email_data = generate_gro_email_content(session)
+        pdf_bytes  = generate_email_pdf(email_data)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": 'attachment; filename="gro_complaint_email.pdf"'},
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/dispute/generate-igms-complaint")
+async def generate_igms_complaint(req: PetitionFromSessionRequest):
+    """Generate a pre-filled IRDAI IGMS complaint document PDF from a completed dispute session."""
+    session: DisputeSession = _dispute_sessions.get(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if session.stage != "complete":
+        raise HTTPException(status_code=400, detail="Case analysis must be complete before generating documents.")
+    try:
+        complaint_data = generate_igms_complaint_content(session)
+        pdf_bytes      = generate_igms_complaint_pdf(complaint_data)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": 'attachment; filename="igms_complaint.pdf"'},
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/dispute/generate-consumer-complaint")
+async def generate_consumer_complaint(req: PetitionFromSessionRequest):
+    """Generate a Consumer Protection Act 2019 complaint PDF from a completed dispute session."""
+    session: DisputeSession = _dispute_sessions.get(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if session.stage != "complete":
+        raise HTTPException(status_code=400, detail="Case analysis must be complete before generating documents.")
+    try:
+        complaint_data = generate_consumer_complaint_content(session)
+        pdf_bytes      = generate_consumer_complaint_pdf(complaint_data)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": 'attachment; filename="consumer_forum_complaint.pdf"'},
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ---------------------------------------------------------------------------
+# Branch D2 — Document upload for dispute session
+# ---------------------------------------------------------------------------
+
+@app.post("/dispute/upload-doc")
+async def dispute_upload_doc(
+    session_id: str = Form(...),
+    doc_type: str = Form(...),   # policy_schedule | policy_wording | rejection_letter
+    file: UploadFile = File(...),
+):
+    """
+    Extract text from an uploaded policy or rejection-letter document and store it
+    in the session facts so the analysis can reference the actual document content.
+    """
+    session: DisputeSession = _dispute_sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+    filename  = file.filename or "document"
+    ext       = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    temp_path = f"/tmp/cw_disp_{session_id}_{filename}"
+
+    try:
+        with open(temp_path, "wb") as f:
+            f.write(await file.read())
+
+        extracted_text = ""
+
+        if ext == "pdf":
+            from core.extractor import extract_text_from_pdf
+            extracted_text = extract_text_from_pdf(temp_path)
+        elif ext in ("jpg", "jpeg", "png", "webp"):
+            raise HTTPException(
+                status_code=415,
+                detail="Image uploads are not yet supported. Please upload a PDF version of the document.",
+            )
+        else:
+            raise HTTPException(status_code=415, detail=f"Unsupported file type '.{ext}'. Please upload a PDF.")
+
+        if not extracted_text.strip():
+            raise HTTPException(status_code=422, detail="Could not extract text from the document. Ensure the PDF contains selectable text (not a scanned image).")
+
+        key_map = {
+            "policy_schedule":  "_policy_schedule_text",
+            "policy_wording":   "_policy_wording_text",
+            "rejection_letter": "_rejection_letter_text",
+        }
+        fact_key = key_map.get(doc_type, f"_{doc_type}_text")
+        session.facts[fact_key] = extracted_text[:6000]
+
+        return {
+            "success":        True,
+            "doc_type":       doc_type,
+            "extracted_chars": len(extracted_text),
+            "preview":        extracted_text[:200].replace("\n", " "),
+        }
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+# ---------------------------------------------------------------------------
+# Branch D3 — Stage-specific help chat
+# ---------------------------------------------------------------------------
+
+class StageHelpRequest(BaseModel):
+    session_id:  str
+    step_number: int
+    step_title:  str
+    user_message: str
+
+
+@app.post("/dispute/stage-help")
+async def dispute_stage_help(req: StageHelpRequest):
+    """
+    Returns targeted advice for a specific escalation step.
+    Powers the inline mini-chat that appears when a user clicks 'Need Help' on a step.
+    """
+    session: DisputeSession = _dispute_sessions.get(req.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    if session.stage != "complete":
+        raise HTTPException(status_code=400, detail="Analysis must be complete before requesting step help.")
+    try:
+        reply = generate_stage_help(session, req.step_number, req.step_title, req.user_message)
+        return {"reply": reply}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

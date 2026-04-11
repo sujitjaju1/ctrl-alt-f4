@@ -101,10 +101,10 @@ export default function Navbar({ isAuthenticated, session, onSignOut, theme, tog
               <ArrowRight size={18} />
             </button>
           </div>
-          <Link to="/" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 700, fontSize: '1.5rem' }}>
-          <ShieldCheck size={32} color="var(--primary-color)" />
-          <span style={{ color: 'var(--text-primary)' }}>Clause<span style={{ color: 'var(--primary-color)' }}>Wise</span></span>
-          </Link>
+          <a href="/" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 700, fontSize: '1.5rem', textDecoration: 'none' }}>
+            <ShieldCheck size={32} color="var(--primary-color)" />
+            <span style={{ color: 'var(--text-primary)' }}>Clause<span style={{ color: 'var(--primary-color)' }}>Wise</span></span>
+          </a>
         </div>
         
         {/* Right side alignment */}
@@ -173,6 +173,17 @@ export default function Navbar({ isAuthenticated, session, onSignOut, theme, tog
                 <User size={18} />
               </button>
             )}
+
+            <a
+              href="https://t.me/clausewise_bot"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="btn-outline"
+              style={{ padding: '0.5rem 1.25rem', fontSize: '0.94rem', display: 'inline-flex', alignItems: 'center', gap: '0.4rem', textDecoration: 'none' }}
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.373 0 0 5.373 0 12s5.373 12 12 12 12-5.373 12-12S18.627 0 12 0zm5.894 8.221-1.97 9.28c-.145.658-.537.818-1.084.508l-3-2.21-1.447 1.394c-.16.16-.295.295-.605.295l.213-3.053 5.56-5.023c.242-.213-.054-.333-.373-.12L7.17 13.5l-2.964-.924c-.643-.204-.657-.643.136-.953l11.57-4.461c.537-.194 1.006.131.982.059z"/></svg>
+              Connect on Telegram
+            </a>
 
             <button onClick={handleAuthAction} className={isAuthenticated ? "btn-outline" : "btn-primary"} style={{ padding: '0.5rem 1.25rem', fontSize: '0.94rem' }}>
             {isAuthenticated ? (

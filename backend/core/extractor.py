@@ -249,3 +249,108 @@ def merge_extractions(schedule_data: dict, wording_data: dict) -> dict:
 
 def extract_policy_data(pdf_path: str) -> dict:
     return analyze_policy_pdf(pdf_path)
+
+
+# ── Text extraction (for pasted policy text from websites) ───────────────────
+
+_EXTRACTION_PROMPT_TEMPLATE = """
+You are an expert at reading Indian health insurance and mediclaim documents.
+
+DOCUMENT TYPE NOTE: {doc_type_note}
+
+Extract the following fields from the policy text below.
+RULES:
+- Extract ONLY what is explicitly stated. Do NOT guess or invent values.
+- If a value is not present, return null.
+- Indian policies say "Sum Insured" (not "coverage limit").
+- Room rent limits appear as "₹X,000 per day" or "X% of Sum Insured per day".
+- Waiting periods are in months — convert if stated in years (2 years = 24 months).
+- Co-payment may appear as "X% co-pay", "patient bears X%", or "co-payment of X%".
+- Restoration appears as "Restore", "Reinstate", "Automatic Restoration of Sum Insured".
+- NCB appears as "No Claim Bonus", "Cumulative Bonus", "Renewal Bonus".
+
+FIELDS TO EXTRACT (return all 16 keys):
+1.  policy_name        — Official plan name (string).
+2.  carrier            — Insurance company name (string).
+3.  sum_insured        — Total coverage in INR as integer (e.g. 500000). null if not found.
+4.  premium_annual     — Annual premium in INR as integer. null if not found.
+5.  room_rent_limit    — Daily room rent cap as integer INR (e.g. 5000), OR "No Limit". null if not mentioned.
+6.  co_payment         — Base co-pay percentage as integer (0 if explicitly nil/waived, null if not mentioned at all).
+7.  waiting_periods    — {{"pre_existing": months as integer, "specific_illness": months as integer}}. Use null for each if not found.
+8.  exclusions         — Top 5 permanent exclusions as plain English list of strings. null if not found.
+9.  icu_charges_limit  — ICU daily limit in INR as integer, or "No Limit". null if not mentioned.
+10. restoration_benefit — true/false/null.
+11. no_claim_bonus     — NCB % per claim-free year as integer (0 if no NCB). null if not mentioned.
+12. deductible         — Compulsory deductible in INR as integer (0 if none). null if not mentioned.
+13. network_hospitals  — Count/description of cashless hospitals (string). null if not mentioned.
+14. wellness_benefits  — List of wellness/preventive benefits (list of strings, empty list if none).
+15. opd_coverage       — true/false/null.
+16. conditional_copay  — Conditional co-pay clauses found in the document. Return null if none found.
+    Look for phrases like "co-payment shall apply", "insured shall bear", "patient contribution",
+    "policyholder shall pay", "proportionate deduction", "non-network", "zone mismatch", "city class".
+    Return an object with these keys (each null if not found):
+    {{
+      "age_based":        {{"threshold_age": integer, "copay_pct": integer}} or null,
+      "non_network":      integer (co-pay % for non-network/non-empanelled hospitals) or null,
+      "zone_mismatch":    integer (co-pay % when treated outside registered zone/city class) or null,
+      "disease_specific": integer (co-pay % for specific listed diseases) or null,
+      "ayush":            integer (co-pay % for AYUSH / alternative medicine treatment) or null,
+      "maternity":        integer (co-pay % for maternity / delivery claims) or null,
+      "cataract":         integer (co-pay % for cataract surgery) or null
+    }}
+
+POLICY TEXT:
+{text_block}
+
+Return ONLY valid JSON with exactly these 16 keys. No explanation, no markdown.
+"""
+
+
+def analyze_policy_text(raw_text: str) -> dict:
+    """
+    Extract structured policy fields from raw text pasted from a website or document.
+    Reuses the same LLM prompt and detection logic as analyze_policy_pdf — just
+    skips the PDF parsing step.
+    """
+    if len(raw_text.strip()) < 80:
+        raise ValueError("Text is too short to contain policy information.")
+
+    logger.info("Raw text length for text extraction: %d chars", len(raw_text))
+
+    is_schedule = _is_policy_schedule(raw_text)
+    logger.info("Text type detected: %s", "Policy Schedule" if is_schedule else "Policy Wording / Generic")
+
+    if is_schedule:
+        text_block = raw_text[:8000]
+        doc_type_note = (
+            "This appears to be a personalised Policy Schedule. "
+            "Extract the actual sum insured, premium, and personal policy details."
+        )
+    else:
+        text_block = _extract_relevant_sections(raw_text, max_chars=12000)
+        doc_type_note = (
+            "This appears to be policy information from an insurer website or brochure. "
+            "Extract whatever financial and clause details are present. "
+            "Return null for fields not mentioned."
+        )
+
+    _redaction = redact_pii(text_block)
+    text_block = _redaction.sanitized_text
+    if _redaction.redaction_count > 0:
+        logger.info("[PII] Redacted %d items from text before extraction.", _redaction.redaction_count)
+
+    prompt = _EXTRACTION_PROMPT_TEMPLATE.format(
+        doc_type_note=doc_type_note,
+        text_block=text_block,
+    )
+
+    extracted = generate_json(prompt)
+
+    logger.info("=== TEXT EXTRACTION RESULTS ===")
+    logger.info("Policy: %s | Carrier: %s", extracted.get("policy_name"), extracted.get("carrier"))
+    logger.info("Sum Insured: %s | Premium: %s", extracted.get("sum_insured"), extracted.get("premium_annual"))
+    logger.info("Co-payment: %s%% | Room Rent: %s", extracted.get("co_payment"), extracted.get("room_rent_limit"))
+    logger.info("===============================")
+
+    extracted["_doc_type"] = "schedule" if is_schedule else "wording"
+    return extracted
